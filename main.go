@@ -13,7 +13,10 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-const prefix = "B-"
+const (
+	prefix = "B-"
+	wcfExt = ".wcf"
+)
 
 var (
 	root string
@@ -137,79 +140,151 @@ func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, mu *sync.Mutex, watched
 	}
 }
 
-// processFolder serially tries each file it receives until one copies
-// successfully, then signals main via done and exits. Running per-folder in
-// its own goroutine keeps the heavy waitStable/copy off the main event loop,
-// which prevents the ReadDirectoryChangesW buffer from overflowing.
+// processFolder waits until a .wcf file is observed in dir, then waits for the
+// folder contents to stop changing, and finally copies the whole folder (tree)
+// into dest. Running per-folder in its own goroutine keeps the heavy
+// stability/copy work off the main event loop, which prevents the
+// ReadDirectoryChangesW buffer from overflowing.
 func processFolder(dir string, ch <-chan string, done chan<- string, stop <-chan struct{}) {
 	defer func() { _ = recover() }()
-	tried := map[string]bool{}
+
+	if !awaitWcf(dir, ch, stop) {
+		return
+	}
+	if !waitFolderStable(dir, stop) {
+		return
+	}
+	if !copyDirWithRename(dir) {
+		return
+	}
+	select {
+	case done <- dir:
+	case <-stop:
+	}
+}
+
+// awaitWcf returns true once a .wcf file is visible in dir. It first scans
+// whatever is already on disk (covers races / pre-existing files), then blocks
+// on channel events until one arrives.
+func awaitWcf(dir string, ch <-chan string, stop <-chan struct{}) bool {
+	if hasWcfFile(dir) {
+		return true
+	}
 	for {
 		select {
 		case path := <-ch:
-			if tried[path] {
-				continue
+			if strings.EqualFold(filepath.Ext(path), wcfExt) {
+				return true
 			}
-			tried[path] = true
-			if !waitStable(path, stop) {
-				continue
+			// Folder may have been populated via a non-.wcf event; re-check.
+			if hasWcfFile(dir) {
+				return true
 			}
-			if !copyWithRename(path) {
-				continue
-			}
-			select {
-			case done <- dir:
-			case <-stop:
-			}
-			return
 		case <-stop:
-			return
+			return false
 		}
 	}
 }
 
-func waitStable(path string, stop <-chan struct{}) bool {
-	var last int64 = -1
+func hasWcfFile(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(e.Name()), wcfExt) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitFolderStable waits until the folder tree (file count + total size) stops
+// changing for two consecutive samples, then verifies every file can be opened
+// for reading (i.e. no writer still holds an exclusive handle on Windows).
+func waitFolderStable(dir string, stop <-chan struct{}) bool {
+	var lastCount int
+	var lastSize int64 = -1
 	stable := 0
-	for i := 0; i < 30; i++ {
-		info, err := os.Stat(path)
+	for i := 0; i < 60; i++ {
+		count, size, err := folderStats(dir)
 		if err != nil {
 			return false
 		}
-		if info.Size() == last {
+		if count == lastCount && size == lastSize {
 			stable++
 			if stable >= 2 {
 				break
 			}
 		} else {
 			stable = 0
-			last = info.Size()
+			lastCount = count
+			lastSize = size
 		}
 		select {
 		case <-stop:
 			return false
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	for i := 0; i < 10; i++ {
-		f, err := os.OpenFile(path, os.O_RDONLY, 0)
-		if err == nil {
+	return allFilesReadable(dir, stop)
+}
+
+func folderStats(dir string) (int, int64, error) {
+	var count int
+	var size int64
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		count++
+		size += info.Size()
+		return nil
+	})
+	return count, size, err
+}
+
+func allFilesReadable(dir string, stop <-chan struct{}) bool {
+	for attempt := 0; attempt < 10; attempt++ {
+		failed := false
+		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				failed = true
+				return filepath.SkipDir
+			}
+			if info.IsDir() {
+				return nil
+			}
+			f, err := os.OpenFile(path, os.O_RDONLY, 0)
+			if err != nil {
+				failed = true
+				return filepath.SkipDir
+			}
 			f.Close()
+			return nil
+		})
+		if !failed {
 			return true
 		}
 		select {
 		case <-stop:
 			return false
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(300 * time.Millisecond):
 		}
 	}
 	return false
 }
 
-func copyWithRename(src string) bool {
+// copyDirWithRename copies src into dest/<basename>, suffixing _N if the
+// target name already exists, and recursively copies the whole tree.
+func copyDirWithRename(src string) bool {
 	base := filepath.Base(src)
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
 	target := filepath.Join(dest, base)
 	for i := 1; ; i++ {
 		_, err := os.Stat(target)
@@ -219,27 +294,62 @@ func copyWithRename(src string) bool {
 		if err != nil {
 			return false
 		}
-		target = filepath.Join(dest, stem+"_"+strconv.Itoa(i)+ext)
+		target = filepath.Join(dest, base+"_"+strconv.Itoa(i))
 	}
+	if err := copyTree(src, target); err != nil {
+		_ = os.RemoveAll(target)
+		return false
+	}
+	return true
+}
+
+func copyTree(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, info.Mode()|0755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		sp := filepath.Join(src, e.Name())
+		dp := filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			if err := copyTree(sp, dp); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFile(sp, dp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
-		return false
+		return err
 	}
 	defer in.Close()
-	out, err := os.Create(target)
+	out, err := os.Create(dst)
 	if err != nil {
-		return false
+		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(target)
-		return false
+		os.Remove(dst)
+		return err
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()
-		os.Remove(target)
-		return false
+		os.Remove(dst)
+		return err
 	}
-	out.Close()
-	return true
+	return out.Close()
 }
