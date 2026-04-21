@@ -17,6 +17,7 @@ import (
 const (
 	bPrefix     = "B-"
 	rule2Prefix = "B-001P"
+	bxxxxLen    = 6 // "B-" + 4-char XXXX
 	wcfExt      = ".wcf"
 	datExt      = ".dat"
 	wglSuffix   = ".wgl"
@@ -75,33 +76,37 @@ func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 }
 
 // classifyWcf decides what to do with a new folder seen under WcfFiles.
-// Rule 2: "B-001P" prefix → fixed external target, wait for .wcf.
-// Rule 3: "B-" prefix with at least one letter in the suffix → same-name
-// target next to the program, wait for .wcf. All-digit suffixes are skipped.
+// Rule 2: "B-001P" prefix → nested under the fixed external "B-001P" parent,
+// wait for .wcf. Rule 3: "B-XXXX" prefix where XXXX is 4 chars and not all
+// digits → nested under <root>/B-XXXX, wait for .wcf.
 func classifyWcf(name string) (copyRule, bool) {
 	if strings.HasPrefix(name, rule2Prefix) {
-		return copyRule{waitExt: wcfExt, targetDir: specialDest}, true
+		return copyRule{waitExt: wcfExt, targetDir: filepath.Join(specialDest, name)}, true
 	}
-	if !strings.HasPrefix(name, bPrefix) {
+	if !matchesBXXXX(name) {
 		return copyRule{}, false
 	}
-	if !hasLetter(name[len(bPrefix):]) {
-		return copyRule{}, false
-	}
-	return copyRule{waitExt: wcfExt, targetDir: filepath.Join(root, name)}, true
+	return copyRule{waitExt: wcfExt, targetDir: filepath.Join(root, name[:bxxxxLen], name)}, true
 }
 
 // classifyOriginal decides what to do with a new folder seen under
-// OriginalFiles. "B-" prefix with at least one letter in the suffix → copy to
-// <name>.wgl next to the program, wait for .dat. All-digit suffixes skipped.
+// OriginalFiles. "B-XXXX" prefix where XXXX is 4 chars and not all digits →
+// nested under <root>/B-XXXX.wgl, wait for .dat.
 func classifyOriginal(name string) (copyRule, bool) {
+	if !matchesBXXXX(name) {
+		return copyRule{}, false
+	}
+	return copyRule{waitExt: datExt, targetDir: filepath.Join(root, name[:bxxxxLen]+wglSuffix, name)}, true
+}
+
+func matchesBXXXX(name string) bool {
+	if len(name) < bxxxxLen {
+		return false
+	}
 	if !strings.HasPrefix(name, bPrefix) {
-		return copyRule{}, false
+		return false
 	}
-	if !hasLetter(name[len(bPrefix):]) {
-		return copyRule{}, false
-	}
-	return copyRule{waitExt: datExt, targetDir: filepath.Join(root, name+wglSuffix)}, true
+	return hasLetter(name[len(bPrefix):bxxxxLen])
 }
 
 func hasLetter(s string) bool {
