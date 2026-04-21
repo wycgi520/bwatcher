@@ -9,19 +9,33 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/fsnotify/fsnotify"
 )
 
 const (
-	prefix = "B-"
-	wcfExt = ".wcf"
+	bPrefix     = "B-"
+	rule2Prefix = "B-001P"
+	wcfExt      = ".wcf"
+	datExt      = ".dat"
+	wglSuffix   = ".wgl"
+	specialDest = `C:\Users\firstRecvData\B-001P`
 )
 
-var (
-	root string
-	dest string
-)
+var root string
+
+type copyRule struct {
+	waitExt   string // extension that must appear before copying
+	targetDir string // absolute target path (folder to create and copy into)
+}
+
+type classifier func(name string) (copyRule, bool)
+
+type folder struct {
+	ch   chan string
+	rule copyRule
+}
 
 func main() {
 	defer func() { _ = recover() }()
@@ -31,25 +45,75 @@ func main() {
 		return
 	}
 	root = filepath.Dir(exe)
-	dest = filepath.Join(root, "WcfFiles")
-	if err := os.MkdirAll(dest, 0755); err != nil {
+
+	wcfSrc := filepath.Join(root, "WcfFiles")
+	origSrc := filepath.Join(root, "OriginalFiles")
+	if err := os.MkdirAll(wcfSrc, 0755); err != nil {
+		return
+	}
+	if err := os.MkdirAll(origSrc, 0755); err != nil {
 		return
 	}
 
-	// Auto-recover: if the watcher dies (buffer overflow, invalidated handle
-	// etc.), rebuild it and keep running. Pre-existing B- folders are NOT
-	// re-attached after recovery — only newly created ones are monitored.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go runLoop(&wg, wcfSrc, classifyWcf)
+	go runLoop(&wg, origSrc, classifyOriginal)
+	wg.Wait()
+}
+
+// runLoop keeps a watcher alive for srcDir — if the underlying fsnotify watcher
+// dies (buffer overflow, invalidated handle, etc.) it is rebuilt. Pre-existing
+// folders are NOT re-attached on recovery; only new creations are monitored.
+func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
+	defer wg.Done()
+	defer func() { _ = recover() }()
 	for {
-		runWatch()
+		runWatch(srcDir, c)
 		time.Sleep(2 * time.Second)
 	}
 }
 
-type folder struct {
-	ch chan string
+// classifyWcf decides what to do with a new folder seen under WcfFiles.
+// Rule 2: "B-001P" prefix → fixed external target, wait for .wcf.
+// Rule 3: "B-" prefix with at least one letter in the suffix → same-name
+// target next to the program, wait for .wcf. All-digit suffixes are skipped.
+func classifyWcf(name string) (copyRule, bool) {
+	if strings.HasPrefix(name, rule2Prefix) {
+		return copyRule{waitExt: wcfExt, targetDir: specialDest}, true
+	}
+	if !strings.HasPrefix(name, bPrefix) {
+		return copyRule{}, false
+	}
+	if !hasLetter(name[len(bPrefix):]) {
+		return copyRule{}, false
+	}
+	return copyRule{waitExt: wcfExt, targetDir: filepath.Join(root, name)}, true
 }
 
-func runWatch() {
+// classifyOriginal decides what to do with a new folder seen under
+// OriginalFiles. "B-" prefix with at least one letter in the suffix → copy to
+// <name>.wgl next to the program, wait for .dat. All-digit suffixes skipped.
+func classifyOriginal(name string) (copyRule, bool) {
+	if !strings.HasPrefix(name, bPrefix) {
+		return copyRule{}, false
+	}
+	if !hasLetter(name[len(bPrefix):]) {
+		return copyRule{}, false
+	}
+	return copyRule{waitExt: datExt, targetDir: filepath.Join(root, name+wglSuffix)}, true
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func runWatch(srcDir string, c classifier) {
 	defer func() { _ = recover() }()
 
 	w, err := fsnotify.NewWatcher()
@@ -57,7 +121,7 @@ func runWatch() {
 		return
 	}
 	defer w.Close()
-	if err := w.Add(root); err != nil {
+	if err := w.Add(srcDir); err != nil {
 		return
 	}
 
@@ -73,7 +137,7 @@ func runWatch() {
 			if !ok {
 				return
 			}
-			handleEvent(w, ev, &mu, watched, done, stop)
+			handleEvent(w, ev, srcDir, c, &mu, watched, done, stop)
 		case dir := <-done:
 			mu.Lock()
 			_ = w.Remove(dir)
@@ -87,39 +151,39 @@ func runWatch() {
 	}
 }
 
-func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, mu *sync.Mutex, watched map[string]*folder, done chan<- string, stop <-chan struct{}) {
-	// A. New B- folder created directly under root.
-	if ev.Op&fsnotify.Create != 0 &&
-		filepath.Dir(ev.Name) == root &&
-		strings.HasPrefix(filepath.Base(ev.Name), prefix) {
-		if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-			mu.Lock()
-			if _, exists := watched[ev.Name]; !exists {
-				if w.Add(ev.Name) == nil {
-					f := &folder{ch: make(chan string, 64)}
-					watched[ev.Name] = f
-					go processFolder(ev.Name, f.ch, done, stop)
-					// Cover the race where a file landed between folder
-					// creation and our Add — enqueue what's already inside.
-					if entries, err := os.ReadDir(ev.Name); err == nil {
-						for _, e := range entries {
-							if e.IsDir() {
-								continue
-							}
-							select {
-							case f.ch <- filepath.Join(ev.Name, e.Name()):
-							default:
+func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, done chan<- string, stop <-chan struct{}) {
+	// A. New folder created directly under the source directory.
+	if ev.Op&fsnotify.Create != 0 && filepath.Dir(ev.Name) == srcDir {
+		if rule, ok := c(filepath.Base(ev.Name)); ok {
+			if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
+				mu.Lock()
+				if _, exists := watched[ev.Name]; !exists {
+					if w.Add(ev.Name) == nil {
+						f := &folder{ch: make(chan string, 64), rule: rule}
+						watched[ev.Name] = f
+						go processFolder(ev.Name, rule, f.ch, done, stop)
+						// Cover the race where a file landed between folder
+						// creation and our Add — enqueue what's already inside.
+						if entries, err := os.ReadDir(ev.Name); err == nil {
+							for _, e := range entries {
+								if e.IsDir() {
+									continue
+								}
+								select {
+								case f.ch <- filepath.Join(ev.Name, e.Name()):
+								default:
+								}
 							}
 						}
 					}
 				}
+				mu.Unlock()
+				return
 			}
-			mu.Unlock()
-			return
 		}
 	}
 
-	// B. File event inside an already-watched B- folder.
+	// B. File event inside an already-watched folder.
 	if ev.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 		return
 	}
@@ -140,21 +204,21 @@ func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, mu *sync.Mutex, watched
 	}
 }
 
-// processFolder waits until a .wcf file is observed in dir, then waits for the
-// folder contents to stop changing, and finally copies the whole folder (tree)
-// into dest. Running per-folder in its own goroutine keeps the heavy
+// processFolder waits until the gating extension is seen in dir, waits for the
+// folder contents to stop changing, then copies the whole tree to the rule's
+// target path. Running per-folder in its own goroutine keeps the
 // stability/copy work off the main event loop, which prevents the
 // ReadDirectoryChangesW buffer from overflowing.
-func processFolder(dir string, ch <-chan string, done chan<- string, stop <-chan struct{}) {
+func processFolder(dir string, rule copyRule, ch <-chan string, done chan<- string, stop <-chan struct{}) {
 	defer func() { _ = recover() }()
 
-	if !awaitWcf(dir, ch, stop) {
+	if !awaitExt(dir, rule.waitExt, ch, stop) {
 		return
 	}
 	if !waitFolderStable(dir, stop) {
 		return
 	}
-	if !copyDirWithRename(dir) {
+	if !copyDirTo(dir, rule.targetDir) {
 		return
 	}
 	select {
@@ -163,21 +227,21 @@ func processFolder(dir string, ch <-chan string, done chan<- string, stop <-chan
 	}
 }
 
-// awaitWcf returns true once a .wcf file is visible in dir. It first scans
-// whatever is already on disk (covers races / pre-existing files), then blocks
-// on channel events until one arrives.
-func awaitWcf(dir string, ch <-chan string, stop <-chan struct{}) bool {
-	if hasWcfFile(dir) {
+// awaitExt returns true once a file with the given extension is visible in
+// dir. It first scans whatever is already on disk (covers races / pre-existing
+// files), then blocks on channel events until one arrives.
+func awaitExt(dir, ext string, ch <-chan string, stop <-chan struct{}) bool {
+	if hasFileExt(dir, ext) {
 		return true
 	}
 	for {
 		select {
 		case path := <-ch:
-			if strings.EqualFold(filepath.Ext(path), wcfExt) {
+			if strings.EqualFold(filepath.Ext(path), ext) {
 				return true
 			}
-			// Folder may have been populated via a non-.wcf event; re-check.
-			if hasWcfFile(dir) {
+			// Folder may have been populated via a non-matching event; re-check.
+			if hasFileExt(dir, ext) {
 				return true
 			}
 		case <-stop:
@@ -186,7 +250,7 @@ func awaitWcf(dir string, ch <-chan string, stop <-chan struct{}) bool {
 	}
 }
 
-func hasWcfFile(dir string) bool {
+func hasFileExt(dir, ext string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
@@ -195,7 +259,7 @@ func hasWcfFile(dir string) bool {
 		if e.IsDir() {
 			continue
 		}
-		if strings.EqualFold(filepath.Ext(e.Name()), wcfExt) {
+		if strings.EqualFold(filepath.Ext(e.Name()), ext) {
 			return true
 		}
 	}
@@ -281,26 +345,38 @@ func allFilesReadable(dir string, stop <-chan struct{}) bool {
 	return false
 }
 
-// copyDirWithRename copies src into dest/<basename>, suffixing _N if the
-// target name already exists, and recursively copies the whole tree.
-func copyDirWithRename(src string) bool {
-	base := filepath.Base(src)
-	target := filepath.Join(dest, base)
+// copyDirTo copies src into target, inserting "_N" before any trailing
+// extension if target already exists, and recursively copies the whole tree.
+func copyDirTo(src, target string) bool {
+	uniqueTarget := target
 	for i := 1; ; i++ {
-		_, err := os.Stat(target)
+		_, err := os.Stat(uniqueTarget)
 		if errors.Is(err, os.ErrNotExist) {
 			break
 		}
 		if err != nil {
 			return false
 		}
-		target = filepath.Join(dest, base+"_"+strconv.Itoa(i))
+		uniqueTarget = suffixBeforeExt(target, "_"+strconv.Itoa(i))
 	}
-	if err := copyTree(src, target); err != nil {
-		_ = os.RemoveAll(target)
+	if err := os.MkdirAll(filepath.Dir(uniqueTarget), 0755); err != nil {
+		return false
+	}
+	if err := copyTree(src, uniqueTarget); err != nil {
+		_ = os.RemoveAll(uniqueTarget)
 		return false
 	}
 	return true
+}
+
+// suffixBeforeExt inserts suffix before the final extension of path's base.
+// e.g. "foo/B-ABCD.wgl" + "_1" → "foo/B-ABCD_1.wgl"; "foo/B-ABCD" + "_1" →
+// "foo/B-ABCD_1".
+func suffixBeforeExt(path, suffix string) string {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	ext := filepath.Ext(base)
+	return filepath.Join(dir, strings.TrimSuffix(base, ext)+suffix+ext)
 }
 
 func copyTree(src, dst string) error {
