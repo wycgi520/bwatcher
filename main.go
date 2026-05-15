@@ -18,17 +18,19 @@ const (
 	bPrefix     = "B-"
 	rule2Prefix = "B-001P"
 	bxxxxLen    = 6 // "B-" + 4-char XXXX
-	wcfExt      = ".wcf"
-	datExt      = ".dat"
-	wglSuffix   = ".wgl"
-	specialDest = `C:\Users\firstRecvData\B-001P`
+	wcfExt          = ".wcf"
+	datExt          = ".dat"
+	wglSuffix       = ".wgl"
+	externalBase    = `C:\Users\firstRecvPath`
+	specialDest     = externalBase + `\B-001P`
+	specialOrigDest = externalBase + `\B-001P.wgl`
 )
 
 var root string
 
 type copyRule struct {
-	waitExt   string // extension that must appear before copying
-	targetDir string // absolute target path (folder to create and copy into)
+	waitExt    string   // extension that must appear before copying
+	targetDirs []string // absolute target paths (folders to create and copy into)
 }
 
 type classifier func(name string) (copyRule, bool)
@@ -78,25 +80,39 @@ func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 // classifyWcf decides what to do with a new folder seen under WcfFiles.
 // Rule 2: "B-001P" prefix → nested under the fixed external "B-001P" parent,
 // wait for .wcf. Rule 3: "B-XXXX" prefix where XXXX is 4 chars and not all
-// digits → nested under <root>/B-XXXX, wait for .wcf.
+// digits → nested under both <root>/B-XXXX and <externalBase>/B-XXXX, wait
+// for .wcf.
 func classifyWcf(name string) (copyRule, bool) {
 	if strings.HasPrefix(name, rule2Prefix) {
-		return copyRule{waitExt: wcfExt, targetDir: filepath.Join(specialDest, name)}, true
+		return copyRule{waitExt: wcfExt, targetDirs: []string{filepath.Join(specialDest, name)}}, true
 	}
 	if !matchesBXXXX(name) {
 		return copyRule{}, false
 	}
-	return copyRule{waitExt: wcfExt, targetDir: filepath.Join(root, name[:bxxxxLen], name)}, true
+	parent := name[:bxxxxLen]
+	return copyRule{waitExt: wcfExt, targetDirs: []string{
+		filepath.Join(root, parent, name),
+		filepath.Join(externalBase, parent, name),
+	}}, true
 }
 
 // classifyOriginal decides what to do with a new folder seen under
-// OriginalFiles. "B-XXXX" prefix where XXXX is 4 chars and not all digits →
-// nested under <root>/B-XXXX.wgl, wait for .dat.
+// OriginalFiles. "B-001P" prefix → nested under the fixed external
+// "B-001P.wgl" parent, wait for .dat. Otherwise "B-XXXX" prefix where XXXX is
+// 4 chars and not all digits → nested under both <root>/B-XXXX.wgl and
+// <externalBase>/B-XXXX.wgl, wait for .dat.
 func classifyOriginal(name string) (copyRule, bool) {
+	if strings.HasPrefix(name, rule2Prefix) {
+		return copyRule{waitExt: datExt, targetDirs: []string{filepath.Join(specialOrigDest, name)}}, true
+	}
 	if !matchesBXXXX(name) {
 		return copyRule{}, false
 	}
-	return copyRule{waitExt: datExt, targetDir: filepath.Join(root, name[:bxxxxLen]+wglSuffix, name)}, true
+	parent := name[:bxxxxLen] + wglSuffix
+	return copyRule{waitExt: datExt, targetDirs: []string{
+		filepath.Join(root, parent, name),
+		filepath.Join(externalBase, parent, name),
+	}}, true
 }
 
 func matchesBXXXX(name string) bool {
@@ -223,8 +239,10 @@ func processFolder(dir string, rule copyRule, ch <-chan string, done chan<- stri
 	if !waitFolderStable(dir, stop) {
 		return
 	}
-	if !copyDirTo(dir, rule.targetDir) {
-		return
+	for _, target := range rule.targetDirs {
+		if !copyDirTo(dir, target) {
+			return
+		}
 	}
 	select {
 	case done <- dir:
