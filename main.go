@@ -2,10 +2,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,18 +15,21 @@ import (
 )
 
 const (
-	bPrefix     = "B-"
-	rule2Prefix = "B-001P"
-	bxxxxLen    = 6 // "B-" + 4-char XXXX
+	bPrefix         = "B-"
+	rule2Prefix     = "B-001P"
+	bxxxxLen        = 6 // "B-" + 4-char XXXX
 	wcfExt          = ".wcf"
 	datExt          = ".dat"
 	wglSuffix       = ".wgl"
 	externalBase    = `C:\Users\firstRecvPath`
 	specialDest     = externalBase + `\B-001P`
 	specialOrigDest = externalBase + `\B-001P.wgl`
+	rescanEvery     = 5 * time.Second
+	rescanBatch     = 64
 )
 
 var root string
+var logMu sync.Mutex
 
 type copyRule struct {
 	waitExt    string   // extension that must appear before copying
@@ -65,9 +68,9 @@ func main() {
 	wg.Wait()
 }
 
-// runLoop keeps a watcher alive for srcDir — if the underlying fsnotify watcher
-// dies (buffer overflow, invalidated handle, etc.) it is rebuilt. Pre-existing
-// folders are NOT re-attached on recovery; only new creations are monitored.
+// runLoop keeps a watcher alive for srcDir; if the underlying fsnotify watcher
+// dies (buffer overflow, invalidated handle, etc.) it is rebuilt and the
+// periodic scan catches eligible folders that were missed by events.
 func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 	defer wg.Done()
 	defer func() { _ = recover() }()
@@ -78,9 +81,9 @@ func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 }
 
 // classifyWcf decides what to do with a new folder seen under WcfFiles.
-// Rule 2: "B-001P" prefix → nested under the fixed external "B-001P" parent,
+// Rule 2: "B-001P" prefix: nested under the fixed external "B-001P" parent,
 // wait for .wcf. Rule 3: "B-XXXX" prefix where XXXX is 4 chars and not all
-// digits → nested under both <root>/B-XXXX and <externalBase>/B-XXXX, wait
+// digits: nested under both <root>/B-XXXX and <externalBase>/B-XXXX, wait
 // for .wcf.
 func classifyWcf(name string) (copyRule, bool) {
 	if strings.HasPrefix(name, rule2Prefix) {
@@ -97,9 +100,9 @@ func classifyWcf(name string) (copyRule, bool) {
 }
 
 // classifyOriginal decides what to do with a new folder seen under
-// OriginalFiles. "B-001P" prefix → nested under the fixed external
+// OriginalFiles. "B-001P" prefix: nested under the fixed external
 // "B-001P.wgl" parent, wait for .dat. Otherwise "B-XXXX" prefix where XXXX is
-// 4 chars and not all digits → nested under both <root>/B-XXXX.wgl and
+// 4 chars and not all digits: nested under both <root>/B-XXXX.wgl and
 // <externalBase>/B-XXXX.wgl, wait for .dat.
 func classifyOriginal(name string) (copyRule, bool) {
 	if strings.HasPrefix(name, rule2Prefix) {
@@ -134,6 +137,54 @@ func hasLetter(s string) bool {
 	return false
 }
 
+// srcTag returns a short label ("wcf" / "orig") derived from the source dir,
+// used as a per-line prefix so logs are scannable without full paths.
+func srcTag(srcDir string) string {
+	switch filepath.Base(srcDir) {
+	case "WcfFiles":
+		return "wcf"
+	case "OriginalFiles":
+		return "orig"
+	default:
+		return filepath.Base(srcDir)
+	}
+}
+
+// shortTarget collapses a target path to "ext:..." or "local:..." relative to
+// the known roots; the full path is kept only as a fallback so unexpected
+// destinations remain debuggable.
+func shortTarget(target string) string {
+	if strings.HasPrefix(target, externalBase) {
+		if rel, err := filepath.Rel(externalBase, target); err == nil {
+			return "ext:" + rel
+		}
+	}
+	if root != "" && strings.HasPrefix(target, root) {
+		if rel, err := filepath.Rel(root, target); err == nil {
+			return "local:" + rel
+		}
+	}
+	return target
+}
+
+func logf(format string, args ...any) {
+	if root == "" {
+		return
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+
+	f, err := os.OpenFile(filepath.Join(root, "bwatcher.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	msg := fmt.Sprintf(format, args...)
+	msg = strings.TrimRight(msg, "\r\n")
+	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05.000") + " " + msg + "\r\n")
+}
+
 func runWatch(srcDir string, c classifier) {
 	defer func() { _ = recover() }()
 
@@ -148,9 +199,11 @@ func runWatch(srcDir string, c classifier) {
 
 	var mu sync.Mutex
 	watched := map[string]*folder{}
-	done := make(chan string, 128)
 	stop := make(chan struct{})
 	defer close(stop)
+
+	logf("[%s] watching", srcTag(srcDir))
+	go scanLoop(w, srcDir, c, &mu, watched, stop)
 
 	for {
 		select {
@@ -158,47 +211,24 @@ func runWatch(srcDir string, c classifier) {
 			if !ok {
 				return
 			}
-			handleEvent(w, ev, srcDir, c, &mu, watched, done, stop)
-		case dir := <-done:
-			mu.Lock()
-			_ = w.Remove(dir)
-			delete(watched, dir)
-			mu.Unlock()
-		case _, ok := <-w.Errors:
+			handleEvent(w, ev, srcDir, c, &mu, watched, stop)
+		case err, ok := <-w.Errors:
 			if !ok {
 				return
+			}
+			if err != nil {
+				logf("[%s] watcher error: %v", srcTag(srcDir), err)
 			}
 		}
 	}
 }
 
-func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, done chan<- string, stop <-chan struct{}) {
+func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
 	// A. New folder created directly under the source directory.
 	if ev.Op&fsnotify.Create != 0 && filepath.Dir(ev.Name) == srcDir {
 		if rule, ok := c(filepath.Base(ev.Name)); ok {
 			if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-				mu.Lock()
-				if _, exists := watched[ev.Name]; !exists {
-					if w.Add(ev.Name) == nil {
-						f := &folder{ch: make(chan string, 64), rule: rule}
-						watched[ev.Name] = f
-						go processFolder(ev.Name, rule, f.ch, done, stop)
-						// Cover the race where a file landed between folder
-						// creation and our Add — enqueue what's already inside.
-						if entries, err := os.ReadDir(ev.Name); err == nil {
-							for _, e := range entries {
-								if e.IsDir() {
-									continue
-								}
-								select {
-								case f.ch <- filepath.Join(ev.Name, e.Name()):
-								default:
-								}
-							}
-						}
-					}
-				}
-				mu.Unlock()
+				startFolder(w, srcDir, ev.Name, rule, true, mu, watched, stop)
 				return
 			}
 		}
@@ -225,38 +255,175 @@ func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classi
 	}
 }
 
-// processFolder waits until the gating extension is seen in dir, waits for the
-// folder contents to stop changing, then copies the whole tree to the rule's
-// target path. Running per-folder in its own goroutine keeps the
-// stability/copy work off the main event loop, which prevents the
-// ReadDirectoryChangesW buffer from overflowing.
-func processFolder(dir string, rule copyRule, ch <-chan string, done chan<- string, stop <-chan struct{}) {
+// scanLoop runs the periodic source-dir scan in its own goroutine so a slow
+// scan never stalls the fsnotify event loop (a stalled loop lets the Windows
+// kernel buffer overflow and silently drops events).
+func scanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
 	defer func() { _ = recover() }()
 
-	if !awaitExt(dir, rule.waitExt, ch, stop) {
-		return
-	}
-	if !waitFolderStable(dir, stop) {
-		return
-	}
-	for _, target := range rule.targetDirs {
-		if !copyDirTo(dir, target) {
+	missingExtLogged := map[string]struct{}{}
+
+	scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
+
+	ticker := time.NewTicker(rescanEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
+		case <-stop:
 			return
 		}
 	}
-	select {
-	case done <- dir:
-	case <-stop:
+}
+
+// scanOnce walks the source dir once and kicks off processFolder goroutines
+// for any eligible folder whose targets are not all present. Every pass
+// re-stats targets so a manually deleted target is picked up and re-copied on
+// the next tick.
+func scanOnce(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}, missingExtLogged map[string]struct{}) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		logf("[%s] scan failed: %v", srcTag(srcDir), err)
+		return
+	}
+	tag := srcTag(srcDir)
+	started := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		rule, ok := c(name)
+		if !ok {
+			continue
+		}
+		dir := filepath.Join(srcDir, name)
+		missing := missingTargetDirs(rule)
+		if len(missing) == 0 {
+			delete(missingExtLogged, dir)
+			continue
+		}
+		if !hasFileExt(dir, rule.waitExt) {
+			if _, logged := missingExtLogged[dir]; !logged {
+				logf("[%s] %s waiting for %s (%d target(s) pending)", tag, name, rule.waitExt, len(missing))
+				missingExtLogged[dir] = struct{}{}
+			}
+			continue
+		}
+		delete(missingExtLogged, dir)
+		if startFolder(w, srcDir, dir, rule, false, mu, watched, stop) {
+			started++
+			if started >= rescanBatch {
+				return
+			}
+		}
 	}
 }
 
+func startFolder(w *fsnotify.Watcher, srcDir, dir string, rule copyRule, watch bool, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) bool {
+	missing := missingTargetDirs(rule)
+	if len(missing) == 0 {
+		return false
+	}
+
+	tag := srcTag(srcDir)
+	name := filepath.Base(dir)
+
+	mu.Lock()
+	if _, exists := watched[dir]; exists {
+		mu.Unlock()
+		return false
+	}
+	f := &folder{ch: make(chan string, 64), rule: rule}
+	if watch {
+		if err := w.Add(dir); err != nil {
+			mu.Unlock()
+			logf("[%s] %s watch failed: %v", tag, name, err)
+			return false
+		}
+	}
+	watched[dir] = f
+	mu.Unlock()
+
+	trigger := "scan"
+	if watch {
+		trigger = "event"
+	}
+	go processFolder(w, mu, watched, srcDir, dir, rule, f.ch, stop)
+	logf("[%s] %s queued via %s (wait %s, %d target(s) pending)", tag, name, trigger, rule.waitExt, len(missing))
+
+	if watch {
+		enqueueExistingFiles(dir, f.ch)
+	}
+	return true
+}
+
+func enqueueExistingFiles(dir string, ch chan<- string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		select {
+		case ch <- filepath.Join(dir, e.Name()):
+		default:
+		}
+	}
+}
+
+// processFolder waits until the gating extension is seen in dir, waits for the
+// folder contents to stop changing, then copies the whole tree to the rule's
+// target path. The deferred cleanup releases the watched-map entry and the
+// fsnotify watch so the next scan can retry (or so the same dir can be
+// processed again if recreated).
+func processFolder(w *fsnotify.Watcher, mu *sync.Mutex, watched map[string]*folder, srcDir, dir string, rule copyRule, ch <-chan string, stop <-chan struct{}) {
+	defer func() { _ = recover() }()
+	defer func() {
+		mu.Lock()
+		_ = w.Remove(dir)
+		delete(watched, dir)
+		mu.Unlock()
+	}()
+
+	tag := srcTag(srcDir)
+	name := filepath.Base(dir)
+
+	if len(missingTargetDirs(rule)) == 0 {
+		return
+	}
+	if !awaitExt(dir, rule.waitExt, ch, stop) {
+		logf("[%s] %s aborted: %s not seen before stop", tag, name, rule.waitExt)
+		return
+	}
+	logf("[%s] %s %s ready, waiting for stable", tag, name, rule.waitExt)
+	if !waitFolderStable(dir, stop) {
+		logf("[%s] %s not stable/readable, will retry on next scan", tag, name)
+		return
+	}
+	targets := missingTargetDirs(rule)
+	logf("[%s] %s stable, copying to %d target(s)", tag, name, len(targets))
+	for _, target := range targets {
+		if !copyDirTo(tag, name, dir, target) {
+			return
+		}
+	}
+	logf("[%s] %s all targets done", tag, name)
+}
+
 // awaitExt returns true once a file with the given extension is visible in
-// dir. It first scans whatever is already on disk (covers races / pre-existing
-// files), then blocks on channel events until one arrives.
+// dir. It scans whatever is already on disk, then keeps polling as a fallback
+// in case a filesystem event is dropped while also reacting to watcher events.
 func awaitExt(dir, ext string, ch <-chan string, stop <-chan struct{}) bool {
 	if hasFileExt(dir, ext) {
 		return true
 	}
+	poll := time.NewTicker(rescanEvery)
+	defer poll.Stop()
 	for {
 		select {
 		case path := <-ch:
@@ -264,6 +431,10 @@ func awaitExt(dir, ext string, ch <-chan string, stop <-chan struct{}) bool {
 				return true
 			}
 			// Folder may have been populated via a non-matching event; re-check.
+			if hasFileExt(dir, ext) {
+				return true
+			}
+		case <-poll.C:
 			if hasFileExt(dir, ext) {
 				return true
 			}
@@ -321,41 +492,44 @@ func waitFolderStable(dir string, stop <-chan struct{}) bool {
 }
 
 func folderStats(dir string) (int, int64, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, err
+	}
 	var count int
 	var size int64
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
 		}
-		if info.IsDir() {
-			return nil
+		info, err := e.Info()
+		if err != nil {
+			return 0, 0, err
 		}
 		count++
 		size += info.Size()
-		return nil
-	})
-	return count, size, err
+	}
+	return count, size, nil
 }
 
 func allFilesReadable(dir string, stop <-chan struct{}) bool {
 	for attempt := 0; attempt < 10; attempt++ {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false
+		}
 		failed := false
-		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY, 0)
 			if err != nil {
 				failed = true
-				return filepath.SkipDir
-			}
-			if info.IsDir() {
-				return nil
-			}
-			f, err := os.OpenFile(path, os.O_RDONLY, 0)
-			if err != nil {
-				failed = true
-				return filepath.SkipDir
+				break
 			}
 			f.Close()
-			return nil
-		})
+		}
 		if !failed {
 			return true
 		}
@@ -368,38 +542,39 @@ func allFilesReadable(dir string, stop <-chan struct{}) bool {
 	return false
 }
 
-// copyDirTo copies src into target, inserting "_N" before any trailing
-// extension if target already exists, and recursively copies the whole tree.
-func copyDirTo(src, target string) bool {
-	uniqueTarget := target
-	for i := 1; ; i++ {
-		_, err := os.Stat(uniqueTarget)
-		if errors.Is(err, os.ErrNotExist) {
-			break
+func missingTargetDirs(rule copyRule) []string {
+	var missing []string
+	for _, target := range rule.targetDirs {
+		if targetMissing(target) {
+			missing = append(missing, target)
 		}
-		if err != nil {
-			return false
-		}
-		uniqueTarget = suffixBeforeExt(target, "_"+strconv.Itoa(i))
 	}
-	if err := os.MkdirAll(filepath.Dir(uniqueTarget), 0755); err != nil {
-		return false
-	}
-	if err := copyTree(src, uniqueTarget); err != nil {
-		_ = os.RemoveAll(uniqueTarget)
-		return false
-	}
-	return true
+	return missing
 }
 
-// suffixBeforeExt inserts suffix before the final extension of path's base.
-// e.g. "foo/B-ABCD.wgl" + "_1" → "foo/B-ABCD_1.wgl"; "foo/B-ABCD" + "_1" →
-// "foo/B-ABCD_1".
-func suffixBeforeExt(path, suffix string) string {
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	ext := filepath.Ext(base)
-	return filepath.Join(dir, strings.TrimSuffix(base, ext)+suffix+ext)
+func targetMissing(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// copyDirTo copies src into target only when that exact target is missing.
+// tag/name are passed in so log lines stay short instead of repeating the full
+// source path on every line.
+func copyDirTo(tag, name, src, target string) bool {
+	if !targetMissing(target) {
+		return true
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		logf("[%s] %s mkdir parent failed for %s: %v", tag, name, shortTarget(target), err)
+		return false
+	}
+	if err := copyTree(src, target); err != nil {
+		_ = os.RemoveAll(target)
+		logf("[%s] %s copy failed -> %s: %v", tag, name, shortTarget(target), err)
+		return false
+	}
+	logf("[%s] %s copied -> %s", tag, name, shortTarget(target))
+	return true
 }
 
 func copyTree(src, dst string) error {
