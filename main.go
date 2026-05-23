@@ -26,6 +26,7 @@ const (
 	specialOrigDest = externalBase + `\B-001P.wgl`
 	rescanEvery     = 5 * time.Second
 	rescanBatch     = 64
+	heartbeatEvery  = 10 * time.Minute
 )
 
 var root string
@@ -73,9 +74,15 @@ func main() {
 // periodic scan catches eligible folders that were missed by events.
 func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 	defer wg.Done()
-	defer func() { _ = recover() }()
 	for {
-		runWatch(srcDir, c)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					logf("[%s] run loop panic: %v", srcTag(srcDir), r)
+				}
+			}()
+			runWatch(srcDir, c)
+		}()
 		time.Sleep(2 * time.Second)
 	}
 }
@@ -186,14 +193,21 @@ func logf(format string, args ...any) {
 }
 
 func runWatch(srcDir string, c classifier) {
-	defer func() { _ = recover() }()
+	tag := srcTag(srcDir)
+	defer func() {
+		if r := recover(); r != nil {
+			logf("[%s] watcher panic: %v", tag, r)
+		}
+	}()
 
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
+		logf("[%s] new watcher failed: %v", tag, err)
 		return
 	}
 	defer w.Close()
 	if err := w.Add(srcDir); err != nil {
+		logf("[%s] watch source failed: %v", tag, err)
 		return
 	}
 
@@ -202,22 +216,24 @@ func runWatch(srcDir string, c classifier) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	logf("[%s] watching", srcTag(srcDir))
-	go scanLoop(w, srcDir, c, &mu, watched, stop)
+	logf("[%s] watching", tag)
+	go superviseScanLoop(w, srcDir, c, &mu, watched, stop)
 
 	for {
 		select {
 		case ev, ok := <-w.Events:
 			if !ok {
+				logf("[%s] event channel closed; rebuilding watcher", tag)
 				return
 			}
 			handleEvent(w, ev, srcDir, c, &mu, watched, stop)
 		case err, ok := <-w.Errors:
 			if !ok {
+				logf("[%s] error channel closed; rebuilding watcher", tag)
 				return
 			}
 			if err != nil {
-				logf("[%s] watcher error: %v", srcTag(srcDir), err)
+				logf("[%s] watcher error: %v", tag, err)
 			}
 		}
 	}
@@ -255,13 +271,36 @@ func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classi
 	}
 }
 
+func superviseScanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
+	tag := srcTag(srcDir)
+	for {
+		stopped := scanLoop(w, srcDir, c, mu, watched, stop)
+		if stopped {
+			return
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(2 * time.Second):
+			logf("[%s] scan loop restarting", tag)
+		}
+	}
+}
+
 // scanLoop runs the periodic source-dir scan in its own goroutine so a slow
 // scan never stalls the fsnotify event loop (a stalled loop lets the Windows
 // kernel buffer overflow and silently drops events).
-func scanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
-	defer func() { _ = recover() }()
+func scanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) (stopped bool) {
+	tag := srcTag(srcDir)
+	defer func() {
+		if r := recover(); r != nil {
+			logf("[%s] scan loop panic: %v", tag, r)
+			stopped = false
+		}
+	}()
 
 	missingExtLogged := map[string]struct{}{}
+	lastHeartbeat := time.Now()
 
 	scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
 
@@ -272,8 +311,12 @@ func scanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, 
 		select {
 		case <-ticker.C:
 			scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
+			if time.Since(lastHeartbeat) >= heartbeatEvery {
+				logf("[%s] scan heartbeat", tag)
+				lastHeartbeat = time.Now()
+			}
 		case <-stop:
-			return
+			return true
 		}
 	}
 }
@@ -382,16 +425,17 @@ func enqueueExistingFiles(dir string, ch chan<- string) {
 // fsnotify watch so the next scan can retry (or so the same dir can be
 // processed again if recreated).
 func processFolder(w *fsnotify.Watcher, mu *sync.Mutex, watched map[string]*folder, srcDir, dir string, rule copyRule, ch <-chan string, stop <-chan struct{}) {
-	defer func() { _ = recover() }()
+	tag := srcTag(srcDir)
+	name := filepath.Base(dir)
 	defer func() {
+		if r := recover(); r != nil {
+			logf("[%s] %s process panic: %v", tag, name, r)
+		}
 		mu.Lock()
 		_ = w.Remove(dir)
 		delete(watched, dir)
 		mu.Unlock()
 	}()
-
-	tag := srcTag(srcDir)
-	name := filepath.Base(dir)
 
 	if len(missingTargetDirs(rule)) == 0 {
 		return
