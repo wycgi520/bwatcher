@@ -10,8 +10,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
-	"github.com/fsnotify/fsnotify"
 )
 
 const (
@@ -39,11 +37,6 @@ type copyRule struct {
 
 type classifier func(name string) (copyRule, bool)
 
-type folder struct {
-	ch   chan string
-	rule copyRule
-}
-
 func main() {
 	defer func() { _ = recover() }()
 
@@ -69,21 +62,41 @@ func main() {
 	wg.Wait()
 }
 
-// runLoop keeps a watcher alive for srcDir; if the underlying fsnotify watcher
-// dies (buffer overflow, invalidated handle, etc.) it is rebuilt and the
-// periodic scan catches eligible folders that were missed by events.
+// runLoop scans srcDir periodically. This trades instant fsnotify events for a
+// small delay, but avoids watcher buffer overflows and per-folder watcher
+// cleanup getting stuck.
 func runLoop(wg *sync.WaitGroup, srcDir string, c classifier) {
 	defer wg.Done()
+	tag := srcTag(srcDir)
+	active := map[string]struct{}{}
+	done := make(chan string, rescanBatch*4)
+	missingExtLogged := map[string]struct{}{}
+	ticker := time.NewTicker(rescanEvery)
+	defer ticker.Stop()
+	lastHeartbeat := time.Now()
+
+	logf("[%s] scanning every %s", tag, rescanEvery)
+
 	for {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					logf("[%s] run loop panic: %v", srcTag(srcDir), r)
+					logf("[%s] scan pass panic: %v", tag, r)
 				}
 			}()
-			runWatch(srcDir, c)
+			drainDone(active, done)
+			scanOnce(srcDir, c, active, done, missingExtLogged)
+			if time.Since(lastHeartbeat) >= heartbeatEvery {
+				logf("[%s] scan heartbeat", tag)
+				lastHeartbeat = time.Now()
+			}
 		}()
-		time.Sleep(2 * time.Second)
+
+		select {
+		case <-ticker.C:
+		case dir := <-done:
+			delete(active, dir)
+		}
 	}
 }
 
@@ -192,140 +205,21 @@ func logf(format string, args ...any) {
 	_, _ = f.WriteString(time.Now().Format("2006-01-02 15:04:05.000") + " " + msg + "\r\n")
 }
 
-func runWatch(srcDir string, c classifier) {
-	tag := srcTag(srcDir)
-	defer func() {
-		if r := recover(); r != nil {
-			logf("[%s] watcher panic: %v", tag, r)
-		}
-	}()
-
-	w, err := fsnotify.NewWatcher()
-	if err != nil {
-		logf("[%s] new watcher failed: %v", tag, err)
-		return
-	}
-	defer w.Close()
-	if err := w.Add(srcDir); err != nil {
-		logf("[%s] watch source failed: %v", tag, err)
-		return
-	}
-
-	var mu sync.Mutex
-	watched := map[string]*folder{}
-	stop := make(chan struct{})
-	defer close(stop)
-
-	logf("[%s] watching", tag)
-	go superviseScanLoop(w, srcDir, c, &mu, watched, stop)
-
+func drainDone(active map[string]struct{}, done <-chan string) {
 	for {
 		select {
-		case ev, ok := <-w.Events:
-			if !ok {
-				logf("[%s] event channel closed; rebuilding watcher", tag)
-				return
-			}
-			handleEvent(w, ev, srcDir, c, &mu, watched, stop)
-		case err, ok := <-w.Errors:
-			if !ok {
-				logf("[%s] error channel closed; rebuilding watcher", tag)
-				return
-			}
-			if err != nil {
-				logf("[%s] watcher error: %v", tag, err)
-			}
-		}
-	}
-}
-
-func handleEvent(w *fsnotify.Watcher, ev fsnotify.Event, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
-	// A. New folder created directly under the source directory.
-	if ev.Op&fsnotify.Create != 0 && filepath.Dir(ev.Name) == srcDir {
-		if rule, ok := c(filepath.Base(ev.Name)); ok {
-			if info, err := os.Stat(ev.Name); err == nil && info.IsDir() {
-				startFolder(w, srcDir, ev.Name, rule, true, mu, watched, stop)
-				return
-			}
-		}
-	}
-
-	// B. File event inside an already-watched folder.
-	if ev.Op&(fsnotify.Create|fsnotify.Write) == 0 {
-		return
-	}
-	parent := filepath.Dir(ev.Name)
-	mu.Lock()
-	f, ok := watched[parent]
-	mu.Unlock()
-	if !ok {
-		return
-	}
-	info, err := os.Stat(ev.Name)
-	if err != nil || info.IsDir() {
-		return
-	}
-	select {
-	case f.ch <- ev.Name:
-	default:
-	}
-}
-
-func superviseScanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) {
-	tag := srcTag(srcDir)
-	for {
-		stopped := scanLoop(w, srcDir, c, mu, watched, stop)
-		if stopped {
+		case dir := <-done:
+			delete(active, dir)
+		default:
 			return
 		}
-		select {
-		case <-stop:
-			return
-		case <-time.After(2 * time.Second):
-			logf("[%s] scan loop restarting", tag)
-		}
 	}
 }
 
-// scanLoop runs the periodic source-dir scan in its own goroutine so a slow
-// scan never stalls the fsnotify event loop (a stalled loop lets the Windows
-// kernel buffer overflow and silently drops events).
-func scanLoop(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) (stopped bool) {
-	tag := srcTag(srcDir)
-	defer func() {
-		if r := recover(); r != nil {
-			logf("[%s] scan loop panic: %v", tag, r)
-			stopped = false
-		}
-	}()
-
-	missingExtLogged := map[string]struct{}{}
-	lastHeartbeat := time.Now()
-
-	scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
-
-	ticker := time.NewTicker(rescanEvery)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			scanOnce(w, srcDir, c, mu, watched, stop, missingExtLogged)
-			if time.Since(lastHeartbeat) >= heartbeatEvery {
-				logf("[%s] scan heartbeat", tag)
-				lastHeartbeat = time.Now()
-			}
-		case <-stop:
-			return true
-		}
-	}
-}
-
-// scanOnce walks the source dir once and kicks off processFolder goroutines
-// for any eligible folder whose targets are not all present. Every pass
-// re-stats targets so a manually deleted target is picked up and re-copied on
-// the next tick.
-func scanOnce(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}, missingExtLogged map[string]struct{}) {
+// scanOnce walks the source dir once and starts processFolder goroutines for
+// eligible folders whose targets are not all present. Every pass re-stats
+// targets so a manually deleted target is picked up and copied again.
+func scanOnce(srcDir string, c classifier, active map[string]struct{}, done chan<- string, missingExtLogged map[string]struct{}) {
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		logf("[%s] scan failed: %v", srcTag(srcDir), err)
@@ -343,6 +237,9 @@ func scanOnce(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, 
 			continue
 		}
 		dir := filepath.Join(srcDir, name)
+		if _, exists := active[dir]; exists {
+			continue
+		}
 		missing := missingTargetDirs(rule)
 		if len(missing) == 0 {
 			delete(missingExtLogged, dir)
@@ -356,96 +253,37 @@ func scanOnce(w *fsnotify.Watcher, srcDir string, c classifier, mu *sync.Mutex, 
 			continue
 		}
 		delete(missingExtLogged, dir)
-		if startFolder(w, srcDir, dir, rule, false, mu, watched, stop) {
-			started++
-			if started >= rescanBatch {
-				return
-			}
+		active[dir] = struct{}{}
+		go processFolder(srcDir, dir, rule, done)
+		logf("[%s] %s queued via scan (wait %s, %d target(s) pending)", tag, name, rule.waitExt, len(missing))
+		started++
+		if started >= rescanBatch {
+			return
 		}
 	}
 }
 
-func startFolder(w *fsnotify.Watcher, srcDir, dir string, rule copyRule, watch bool, mu *sync.Mutex, watched map[string]*folder, stop <-chan struct{}) bool {
-	missing := missingTargetDirs(rule)
-	if len(missing) == 0 {
-		return false
-	}
-
-	tag := srcTag(srcDir)
-	name := filepath.Base(dir)
-
-	mu.Lock()
-	if _, exists := watched[dir]; exists {
-		mu.Unlock()
-		return false
-	}
-	f := &folder{ch: make(chan string, 64), rule: rule}
-	if watch {
-		if err := w.Add(dir); err != nil {
-			mu.Unlock()
-			logf("[%s] %s watch failed: %v", tag, name, err)
-			return false
-		}
-	}
-	watched[dir] = f
-	mu.Unlock()
-
-	trigger := "scan"
-	if watch {
-		trigger = "event"
-	}
-	go processFolder(w, mu, watched, srcDir, dir, rule, f.ch, stop)
-	logf("[%s] %s queued via %s (wait %s, %d target(s) pending)", tag, name, trigger, rule.waitExt, len(missing))
-
-	if watch {
-		enqueueExistingFiles(dir, f.ch)
-	}
-	return true
-}
-
-func enqueueExistingFiles(dir string, ch chan<- string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		select {
-		case ch <- filepath.Join(dir, e.Name()):
-		default:
-		}
-	}
-}
-
-// processFolder waits until the gating extension is seen in dir, waits for the
-// folder contents to stop changing, then copies the whole tree to the rule's
-// target path. The deferred cleanup releases the watched-map entry and the
-// fsnotify watch so the next scan can retry (or so the same dir can be
-// processed again if recreated).
-func processFolder(w *fsnotify.Watcher, mu *sync.Mutex, watched map[string]*folder, srcDir, dir string, rule copyRule, ch <-chan string, stop <-chan struct{}) {
+// processFolder re-checks the gating extension, waits for the folder contents
+// to stop changing, then copies the whole tree to the rule's missing targets.
+func processFolder(srcDir, dir string, rule copyRule, done chan<- string) {
 	tag := srcTag(srcDir)
 	name := filepath.Base(dir)
 	defer func() {
 		if r := recover(); r != nil {
 			logf("[%s] %s process panic: %v", tag, name, r)
 		}
-		mu.Lock()
-		_ = w.Remove(dir)
-		delete(watched, dir)
-		mu.Unlock()
+		done <- dir
 	}()
 
 	if len(missingTargetDirs(rule)) == 0 {
 		return
 	}
-	if !awaitExt(dir, rule.waitExt, ch, stop) {
-		logf("[%s] %s aborted: %s not seen before stop", tag, name, rule.waitExt)
+	if !hasFileExt(dir, rule.waitExt) {
+		logf("[%s] %s skipped: %s disappeared before processing", tag, name, rule.waitExt)
 		return
 	}
 	logf("[%s] %s %s ready, waiting for stable", tag, name, rule.waitExt)
-	if !waitFolderStable(dir, stop) {
+	if !waitFolderStable(dir) {
 		logf("[%s] %s not stable/readable, will retry on next scan", tag, name)
 		return
 	}
@@ -457,35 +295,6 @@ func processFolder(w *fsnotify.Watcher, mu *sync.Mutex, watched map[string]*fold
 		}
 	}
 	logf("[%s] %s all targets done", tag, name)
-}
-
-// awaitExt returns true once a file with the given extension is visible in
-// dir. It scans whatever is already on disk, then keeps polling as a fallback
-// in case a filesystem event is dropped while also reacting to watcher events.
-func awaitExt(dir, ext string, ch <-chan string, stop <-chan struct{}) bool {
-	if hasFileExt(dir, ext) {
-		return true
-	}
-	poll := time.NewTicker(rescanEvery)
-	defer poll.Stop()
-	for {
-		select {
-		case path := <-ch:
-			if strings.EqualFold(filepath.Ext(path), ext) {
-				return true
-			}
-			// Folder may have been populated via a non-matching event; re-check.
-			if hasFileExt(dir, ext) {
-				return true
-			}
-		case <-poll.C:
-			if hasFileExt(dir, ext) {
-				return true
-			}
-		case <-stop:
-			return false
-		}
-	}
 }
 
 func hasFileExt(dir, ext string) bool {
@@ -507,7 +316,7 @@ func hasFileExt(dir, ext string) bool {
 // waitFolderStable waits until the folder tree (file count + total size) stops
 // changing for two consecutive samples, then verifies every file can be opened
 // for reading (i.e. no writer still holds an exclusive handle on Windows).
-func waitFolderStable(dir string, stop <-chan struct{}) bool {
+func waitFolderStable(dir string) bool {
 	var lastCount int
 	var lastSize int64 = -1
 	stable := 0
@@ -526,13 +335,9 @@ func waitFolderStable(dir string, stop <-chan struct{}) bool {
 			lastCount = count
 			lastSize = size
 		}
-		select {
-		case <-stop:
-			return false
-		case <-time.After(300 * time.Millisecond):
-		}
+		time.Sleep(300 * time.Millisecond)
 	}
-	return allFilesReadable(dir, stop)
+	return allFilesReadable(dir)
 }
 
 func folderStats(dir string) (int, int64, error) {
@@ -556,7 +361,7 @@ func folderStats(dir string) (int, int64, error) {
 	return count, size, nil
 }
 
-func allFilesReadable(dir string, stop <-chan struct{}) bool {
+func allFilesReadable(dir string) bool {
 	for attempt := 0; attempt < 10; attempt++ {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -577,11 +382,7 @@ func allFilesReadable(dir string, stop <-chan struct{}) bool {
 		if !failed {
 			return true
 		}
-		select {
-		case <-stop:
-			return false
-		case <-time.After(300 * time.Millisecond):
-		}
+		time.Sleep(300 * time.Millisecond)
 	}
 	return false
 }
